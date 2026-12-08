@@ -66,9 +66,15 @@ class VersionedRuntimeDiscoveryTests(unittest.TestCase):
         self._make_version("5.12.1", exe_name="OtherRuntime.exe")
         self.assertEqual(signin._resolve_versioned_runtime(str(self.launcher)), str(target))
 
-    def test_explicit_override_is_not_rewritten_even_if_versions_exists(self):
-        self._make_version("5.12.1")
-        with patch.dict(os.environ, {"WORKBUDDY_EXE": str(self.launcher)}):
+    def test_explicit_override_resolves_versioned_runtime_on_windows(self):
+        target = self._make_version("5.12.1")
+        with patch.object(signin.sys, "platform", "win32"):
+            with patch.dict(os.environ, {"WORKBUDDY_EXE": str(self.launcher)}):
+                self.assertEqual(signin.find_workbuddy_runtime(), os.path.abspath(str(target)))
+            with patch.dict(os.environ, {"WORKBUDDY_EXE": str(target)}):
+                self.assertEqual(signin.find_workbuddy_runtime(), os.path.abspath(str(target)))
+        with patch.object(signin.sys, "platform", "linux"), \
+                patch.dict(os.environ, {"WORKBUDDY_EXE": str(self.launcher)}):
             self.assertEqual(signin.find_workbuddy_runtime(), os.path.abspath(str(self.launcher)))
 
     def test_doctor_reports_versioned_runtime_metadata(self):

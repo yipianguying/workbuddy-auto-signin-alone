@@ -574,7 +574,7 @@ def find_workbuddy_runtime(edition=EDITION_CN):
         path = os.path.abspath(os.path.expanduser(override))
         if not os.path.isfile(path) or (os.name != "nt" and not os.access(path, os.X_OK)):
             raise AuthError("INVALID_RUNTIME_PATH")
-        return path
+        return _resolve_versioned_runtime(path) if sys.platform == "win32" else path
     home = os.path.expanduser("~")
     candidates = []
     if sys.platform == "win32":

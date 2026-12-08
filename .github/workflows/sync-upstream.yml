@@ -1,0 +1,76 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: '17 2 * * *'  # 每天 02:17 UTC（北京时间 10:17）自动检查并同步上游
+  workflow_dispatch:      # 支持随时在 Actions 页面手动触发同步
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync with 88lin/workbuddy-auto-signin
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout fork repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Fetch and merge upstream/main
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/88lin/workbuddy-auto-signin.git
+          git fetch upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream/main."
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! git merge --no-edit upstream/main; then
+            echo "::error::Merge conflict detected while syncing upstream/main. Conflicting files:"
+            git diff --name-only --diff-filter=U
+            git merge --abort
+            exit 1
+          fi
+
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify unit tests after merge
+        if: steps.merge.outputs.updated == 'true'
+        run: python -m unittest discover -s tests -v
+
+      - name: Push synced main branch
+        if: steps.merge.outputs.updated == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git push origin main; then
+            echo "::error::Failed to push synced commits to origin/main. If upstream modified files under .github/workflows/, add a PAT with 'repo' and 'workflow' scopes as secret UPSTREAM_SYNC_TOKEN, or sync manually locally via 'git fetch upstream && git merge upstream/main && git push'."
+            exit 1
+          fi
