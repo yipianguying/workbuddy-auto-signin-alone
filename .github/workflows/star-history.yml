@@ -11,9 +11,16 @@ permissions:
 jobs:
   star-history:
     runs-on: ubuntu-latest
+    env:
+      HAS_STAR_HISTORY_TOKEN: ${{ secrets.STAR_HISTORY_TOKEN != '' }}
     steps:
+      - name: Explain why chart generation is skipped
+        if: env.HAS_STAR_HISTORY_TOKEN != 'true'
+        run: echo '未配置 STAR_HISTORY_TOKEN，已跳过本仓库的 Star 历史图生成。' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
-      - uses: carsteneu/mystarhistory@v1
+        if: env.HAS_STAR_HISTORY_TOKEN == 'true'
+      - uses: carsteneu/mystarhistory@ec82d645a6df185f4d845b33691a6bcdd02f608a # v1.3.5
+        if: env.HAS_STAR_HISTORY_TOKEN == 'true'
         with:
           repos: ${{ github.repository }}
           token: ${{ secrets.STAR_HISTORY_TOKEN }}
