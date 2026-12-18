@@ -176,7 +176,7 @@ AUTH_REASONS = {
     "KEY_MISMATCH": "凭据与所选客户端的密钥不匹配，请用 WORKBUDDY_EXE 指定对应客户端",
     "DECRYPT_FAILED": "加密凭据认证失败，请检查客户端版本及凭据是否完整",
     "HELPER_TIMEOUT": "凭据处理超时，已停止子进程，请稍后重试",
-    "HELPER_PROTOCOL": "客户端凭据助手返回无效结果，请检查客户端和脚本版本",
+    "HELPER_PROTOCOL": "客户端凭据助手返回无效结果，请检查客户端、脚本版本及 WORKBUDDY_EXE 环境变量",
 }
 
 # Fixed code only in argv; the encrypted field travels over stdin. Build material
@@ -815,19 +815,19 @@ def find_auth_file():
     home = os.path.expanduser("~")
     local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
     xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    new_auth_dir = os.path.join(home, ".workbuddy", "auth")
     candidates = [
-        os.path.join(local, AUTH_BASENAME),                                  # Windows 桌面端
-        os.path.join(local, AI_AUTH_BASENAME),                               # Windows 桌面端（AI 版）
-        os.path.join(local, CLI_AUTH_BASENAME),                              # Windows CodeBuddy CLI / 插件
-        os.path.join(home, "Library", "Application Support", AUTH_BASENAME),  # macOS 桌面端
-        os.path.join(xdg_data, CLI_AUTH_BASENAME),                           # Linux CodeBuddy CLI
+        os.path.join(new_auth_dir, "workbuddy-desktop.info"),                 # 5.13.1+ 桌面端（迁移后新位置）
+        os.path.join(local, AUTH_BASENAME),                                   # Windows 桌面端（旧位置）
+        os.path.join(new_auth_dir, "workbuddy-desktop-ai.info"),              # 5.13.1+ 桌面端（AI 版）
+        os.path.join(local, AI_AUTH_BASENAME),                                # Windows 桌面端（AI 版，旧位置）
+        os.path.join(local, CLI_AUTH_BASENAME),                               # Windows CodeBuddy CLI / 插件
+        os.path.join(home, "Library", "Application Support", AUTH_BASENAME),  # macOS 桌面端（旧位置）
+        os.path.join(xdg_data, CLI_AUTH_BASENAME),                            # Linux CodeBuddy CLI
     ]
     if sys.platform == "linux":
-        candidates.append(os.path.join(xdg_data, AUTH_BASENAME))              # Linux 桌面端
-    candidates.extend([
-        os.path.join(home, ".config", AUTH_BASENAME),                        # Linux（旧猜测，保留）
-        os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),  # 兜底
-    ])
+        candidates.append(os.path.join(xdg_data, AUTH_BASENAME))              # Linux 桌面端（旧位置）
+    candidates.append(os.path.join(home, ".config", AUTH_BASENAME))           # Linux（旧猜测，保留）
     for c in candidates:
         if os.path.exists(c):
             return c, candidates
@@ -3202,7 +3202,13 @@ def _run_one_account(action, auth_file, label=None, entry=None):
     # 只有具名账号（绑定过的）才带 uid 提示：没绑账号时输出与原来保持一致。
     out_entry = {"uid_hint": _uid_hint(session["account"].get("uid"))} if label else {}
     code, out, quiet, steps = _dispatch(action, headers, endpoint)
-    out = dict(out_entry, **out) if isinstance(out, dict) else out
+    if isinstance(out, dict):
+        out = dict(out_entry, **out)
+        if entry and (
+            out.get("result") == "AUTH_REJECTED" or out.get("growth_result") == "AUTH_REJECTED"
+        ) and isinstance(out.get("report"), str):
+            hint = ("signin.py bind %s --force" % label) if label else "bind --force"
+            out["report"] += "；若曾在客户端点击「退出登录」切号，旧快照令牌会被服务端吊销，请重新登录该账号后执行 %s" % hint
     return code, out, quiet, steps
 
 
