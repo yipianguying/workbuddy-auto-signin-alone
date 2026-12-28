@@ -428,7 +428,22 @@ class HelperTests(unittest.TestCase):
     def test_output_limits(self):
         for stream, limit in (("stdout", signin.AUTH_OUTPUT_LIMIT), ("stderr", 8192)):
             with self.subTest(stream=stream):
+                before = time.monotonic()
                 self.assert_failure("HELPER_PROTOCOL", code="process.%s.write('x'.repeat(%d));setInterval(()=>{},1000);" % (stream, limit + 1))
+                self.assertLess(time.monotonic() - before, 5)
+
+    def test_output_limit_kills_descendant_process(self):
+        # 模拟 nvm shim 等包装器：父进程拉起子进程后继承管道句柄，超限时须迅速返回协议错误。
+        wrapper = (
+            "const { spawn } = require('child_process');"
+            "const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},5000)'], { stdio: 'inherit' });"
+            "process.stdout.write('x'.repeat(%d));"
+            "setInterval(()=>{},1000);"
+        ) % (signin.AUTH_OUTPUT_LIMIT + 1)
+        before = time.monotonic()
+        with patch.object(signin, "AUTH_HELPER_TIMEOUT", 5.0):
+            self.assert_failure("HELPER_PROTOCOL", code=wrapper)
+        self.assertLess(time.monotonic() - before, 4)
 
     def test_timeout_kills_and_reaps_process(self):
         processes = []

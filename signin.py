@@ -651,6 +651,108 @@ def find_workbuddy_runtime(edition=EDITION_CN, *, allow_shared_override=True):
     raise AuthError("RUNTIME_NOT_FOUND")
 
 
+def _create_windows_job(process):
+    """在 Windows 上将子进程绑定到关闭即销毁的 Job Object，避免包装器进程残留子孙进程。"""
+    if os.name != "nt":
+        return None
+    handle = getattr(process, "_handle", None)
+    if handle is None:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _BasicLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _ExtendedLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimitInfo),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _ExtendedLimitInfo()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle(job)
+            return None
+        if not kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(int(handle))):
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _terminate_windows_job(job):
+    """终止 Windows Job Object 内的全部进程。"""
+    if job is None or os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        return bool(kernel32.TerminateJobObject(job, 1))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _close_windows_job(job):
+    """关闭 Windows Job Object 句柄。"""
+    if job is None or os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(job)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
 def _run_auth_helper(exe, request):
     """Bound every pipe and deadline; never include captured data in exceptions."""
     data = json.dumps(dict(request, version=1), ensure_ascii=True).encode("ascii")
@@ -669,15 +771,46 @@ def _run_auth_helper(exe, request):
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except OSError:
         raise AuthError("RUNTIME_UNAVAILABLE") from None
+    job = _create_windows_job(process)
     output = {}
     failed = threading.Event()
+    kill_lock = threading.Lock()
+    terminated = False
+
+    def terminate():
+        # 先终止整棵进程树（如 nvm shim 拉起的真实 node.exe），再兜底 kill 主进程，
+        # 避免子进程继续持有管道写端导致 read_pipe 线程阻塞到超时。
+        nonlocal terminated
+        with kill_lock:
+            if terminated:
+                return
+            terminated = True
+            if job is not None:
+                _terminate_windows_job(job)
+            elif os.name == "nt" and process.poll() is None:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2,
+                        shell=False,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            try:
+                if process.poll() is None:
+                    process.kill()
+            except OSError:
+                pass
 
     def read_pipe(name, pipe, limit):
         try:
             captured = pipe.read(limit + 1)
             if len(captured) > limit:
                 failed.set()
-                process.kill()
+                terminate()
             else:
                 output[name] = captured
         except OSError:
@@ -701,6 +834,12 @@ def _run_auth_helper(exe, request):
             process.wait(timeout=max(0.001, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             raise AuthError("HELPER_TIMEOUT") from None
+        # 若已触发超限或管道错误，立即终止整棵进程树并按协议错误处理，避免被误报为超时。
+        if failed.is_set():
+            terminate()
+            for worker in workers:
+                worker.join(min(1.0, max(0, deadline - time.monotonic())))
+            raise AuthError("HELPER_PROTOCOL")
         for worker in workers:
             worker.join(max(0, deadline - time.monotonic()))
         if any(worker.is_alive() for worker in workers):
@@ -721,8 +860,7 @@ def _run_auth_helper(exe, request):
             raise AuthError("HELPER_PROTOCOL")
         return reply
     finally:
-        if process.poll() is None:
-            process.kill()
+        terminate()
         process.wait()
         for worker in workers:
             if worker.ident is not None:
@@ -731,6 +869,7 @@ def _run_auth_helper(exe, request):
         if not any(worker.is_alive() for worker in workers):
             for pipe in (process.stdin, process.stdout, process.stderr):
                 pipe.close()
+        _close_windows_job(job)
 
 
 def resolve_session(session, *, allow_shared_override=True):
