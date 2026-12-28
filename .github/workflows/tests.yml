@@ -5,6 +5,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: '同时运行 macOS 测试（托管 arm64 runner 可能排队超时）'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         python: ['3.10', '3.13']
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +31,24 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       # Node is a test harness only; production uses the installed client.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m unittest discover -s tests -v
+
+  # 托管 macOS arm64 runner 长期容量不足，默认自动运行中排队 15 分钟会被取消，
+  # 改为仅在手动触发并勾选 include_macos 时执行，避免阻塞日常 CI。
+  auth-macos:
+    name: Auth (macos-latest, Python 3.13)
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      # Node 仅作为测试夹具使用，生产环境使用客户端自带运行时。
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
