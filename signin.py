@@ -590,11 +590,44 @@ def _parse_helper_reply(raw_bytes):
     raise AuthError("HELPER_PROTOCOL")
 
 
+def _scoop_config_roots(home):
+    """从 Scoop config.json 读取 root_path/global_path，兼容未注入 SCOOP 的计划任务环境。"""
+    config_paths = []
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    if xdg_config:
+        config_paths.append(os.path.join(xdg_config, "scoop", "config.json"))
+    if home:
+        config_paths.append(os.path.join(home, ".config", "scoop", "config.json"))
+    roots = []
+    seen = set()
+    for cfg in config_paths:
+        key = os.path.normcase(os.path.abspath(cfg))
+        if key in seen or not os.path.isfile(cfg):
+            continue
+        seen.add(key)
+        try:
+            with open(cfg, "r", encoding="utf-8-sig") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for field in ("root_path", "global_path"):
+            val = data.get(field)
+            if isinstance(val, str) and val.strip():
+                roots.append(val.strip())
+    return roots
+
+
 def _scoop_runtime_candidates(edition, home):
     """枚举 Scoop 安装目录下的对应版本运行时，互不回退。"""
     roots = []
     seen = set()
-    for raw in (os.environ.get("SCOOP"), os.path.join(home, "scoop")):
+    raw_roots = [os.environ.get("SCOOP"), os.environ.get("SCOOP_GLOBAL")]
+    raw_roots.extend(_scoop_config_roots(home))
+    if home:
+        raw_roots.append(os.path.join(home, "scoop"))
+    for raw in raw_roots:
         if not raw:
             continue
         root = os.path.abspath(os.path.expanduser(raw))

@@ -260,6 +260,39 @@ class RuntimeDiscoveryTests(unittest.TestCase):
             self.assertEqual(signin.find_workbuddy_runtime(signin.EDITION_CN), cn_exe)
             self.assertEqual(signin.find_workbuddy_runtime(signin.EDITION_AI), ai_exe)
 
+    def test_scoop_runtime_discovery_reads_config_json_without_scoop_env(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp) / "home"
+            scoop_root = Path(temp) / "custom-scoop"
+            cfg = home / ".config" / "scoop" / "config.json"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({"root_path": str(scoop_root)}), encoding="utf-8-sig")
+            cn_exe = scoop_root / "apps" / "workbuddy-cn" / "current" / "WorkBuddy.exe"
+            ai_exe = scoop_root / "apps" / "workbuddy" / "current" / "WorkBuddyAI-app.exe"
+            for exe in (cn_exe, ai_exe):
+                exe.parent.mkdir(parents=True)
+                exe.write_bytes(b"")
+            environ = {
+                "WORKBUDDY_EXE": "", "WORKBUDDY_CN_EXE": "", "WORKBUDDY_AI_EXE": "",
+                "SCOOP": "", "SCOOP_GLOBAL": "", "XDG_CONFIG_HOME": "",
+                "LOCALAPPDATA": str(Path(temp) / "local"),
+                "ProgramFiles": "", "ProgramFiles(x86)": "",
+            }
+            with patch.object(sys, "platform", "win32"), \
+                    patch("os.name", "nt"), \
+                    patch.dict(sys.modules, {"winreg": FakeRegistry()}), \
+                    patch.dict(os.environ, environ), \
+                    patch("os.path.expanduser", side_effect=lambda p: str(home) if p == "~" else p), \
+                    patch.object(signin, "_resolve_versioned_runtime", side_effect=lambda p: p):
+                self.assertEqual(
+                    signin.find_workbuddy_runtime(signin.EDITION_CN, allow_shared_override=False),
+                    os.path.abspath(str(cn_exe)),
+                )
+                self.assertEqual(
+                    signin.find_workbuddy_runtime(signin.EDITION_AI, allow_shared_override=False),
+                    os.path.abspath(str(ai_exe)),
+                )
+
     def test_edition_override_and_ignore_shared_override(self):
         with tempfile.TemporaryDirectory() as temp:
             shared = os.path.join(temp, "WorkBuddy.exe")
