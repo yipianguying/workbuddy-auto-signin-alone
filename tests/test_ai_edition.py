@@ -145,6 +145,29 @@ class AuthFileDiscoveryTests(unittest.TestCase):
         path, _ = self.find([signin.AUTH_BASENAME, signin.AI_AUTH_BASENAME])
         self.assertTrue(path.endswith("workbuddy-desktop.info"))
 
+    def test_ai_dedicated_auth_dir_takes_priority(self):
+        home = Path(self.temp.name) if hasattr(self, "temp") else Path(r"C:\Users\someone")
+        local = home / "AppData" / "Local"
+        dedicated_ai = os.path.join(str(home), ".workbuddy-ai", "auth", "workbuddy-desktop-ai.info")
+        shared_ai = os.path.join(str(home), ".workbuddy", "auth", "workbuddy-desktop-ai.info")
+        legacy_ai = os.path.join(str(local), signin.AI_AUTH_BASENAME)
+        with patch.dict(os.environ, {"WORKBUDDY_AUTH_FILE": "", "LOCALAPPDATA": str(local)}), \
+                patch("os.path.expanduser", return_value=str(home)), \
+                patch("os.path.exists", side_effect=lambda p: p in {dedicated_ai, shared_ai, legacy_ai}):
+            self.assertEqual(signin.find_auth_file()[0], dedicated_ai)
+
+    def test_find_auth_files_discovers_both_editions_ignoring_override(self):
+        home = r"C:\Users\someone"
+        local = ntpath.join(home, "AppData", "Local")
+        cn_path = os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info")
+        ai_path = os.path.join(home, ".workbuddy-ai", "auth", "workbuddy-desktop-ai.info")
+        with patch.dict(os.environ, {"WORKBUDDY_AUTH_FILE": r"C:\stale\workbuddy-desktop.info",
+                                     "LOCALAPPDATA": local}), \
+                patch("os.path.expanduser", return_value=home), \
+                patch("os.path.exists", side_effect=lambda p: p in {cn_path, ai_path}):
+            found, _ = signin.find_auth_files()
+        self.assertEqual(found, [(signin.EDITION_CN, cn_path), (signin.EDITION_AI, ai_path)])
+
 
 class RuntimeDiscoveryTests(unittest.TestCase):
     LOCAL = r"C:\Users\someone\AppData\Local"
@@ -216,8 +239,42 @@ class RuntimeDiscoveryTests(unittest.TestCase):
             # A real override has to be executable on POSIX; write_bytes alone
             # leaves 0644, which find_workbuddy_runtime correctly refuses.
             os.chmod(exe, 0o755)
-            with patch.dict(os.environ, {"WORKBUDDY_EXE": exe}):
+            with patch.dict(os.environ, {"WORKBUDDY_EXE": exe, "WORKBUDDY_AI_EXE": ""}):
                 self.assertEqual(signin.find_workbuddy_runtime(signin.EDITION_AI), os.path.abspath(exe))
+
+    def test_scoop_runtime_discovery_keeps_editions_isolated(self):
+        scoop_root = r"D:\Scoop"
+        cn_exe = ntpath.join(scoop_root, "apps", "workbuddy-cn", "current", "WorkBuddy.exe")
+        ai_exe = ntpath.join(scoop_root, "apps", "workbuddy", "current", "WorkBuddyAI-app.exe")
+        existing = {ntpath.normcase(cn_exe), ntpath.normcase(ai_exe)}
+        environ = {"WORKBUDDY_EXE": "", "WORKBUDDY_CN_EXE": "", "WORKBUDDY_AI_EXE": "",
+                   "SCOOP": scoop_root, "LOCALAPPDATA": self.LOCAL,
+                   "ProgramFiles": r"C:\Program Files", "ProgramFiles(x86)": ""}
+        with patch.object(sys, "platform", "win32"), \
+                patch("os.name", "nt"), \
+                patch.dict(sys.modules, {"winreg": FakeRegistry()}), \
+                patch.dict(os.environ, environ), \
+                patch("os.path.join", ntpath.join), patch("os.path.abspath", lambda p: p), \
+                patch("os.path.isdir", return_value=False), \
+                patch("os.path.isfile", side_effect=lambda p: ntpath.normcase(p) in existing):
+            self.assertEqual(signin.find_workbuddy_runtime(signin.EDITION_CN), cn_exe)
+            self.assertEqual(signin.find_workbuddy_runtime(signin.EDITION_AI), ai_exe)
+
+    def test_edition_override_and_ignore_shared_override(self):
+        with tempfile.TemporaryDirectory() as temp:
+            shared = os.path.join(temp, "WorkBuddy.exe")
+            ai_custom = os.path.join(temp, "WorkBuddyAI-app.exe")
+            for p in (shared, ai_custom):
+                Path(p).write_bytes(b"")
+                os.chmod(p, 0o755)
+            with patch.dict(os.environ, {"WORKBUDDY_EXE": shared, "WORKBUDDY_AI_EXE": ai_custom}):
+                self.assertEqual(signin.find_workbuddy_runtime(signin.EDITION_AI), os.path.abspath(ai_custom))
+            with patch.dict(os.environ, {"WORKBUDDY_EXE": shared, "WORKBUDDY_AI_EXE": ""}), \
+                    patch.object(signin, "_scoop_runtime_candidates", return_value=[]), \
+                    patch.object(sys, "platform", "linux"):
+                with self.assertRaises(signin.AuthError) as caught:
+                    signin.find_workbuddy_runtime(signin.EDITION_AI, allow_shared_override=False)
+                self.assertEqual(caught.exception.reason, "RUNTIME_NOT_FOUND")
 
     def test_macos_ai_has_no_implicit_runtime(self):
         with patch.object(sys, "platform", "darwin"), patch.dict(os.environ, {"WORKBUDDY_EXE": ""}), \
@@ -226,6 +283,73 @@ class RuntimeDiscoveryTests(unittest.TestCase):
             with self.assertRaises(signin.AuthError):
                 signin.find_workbuddy_runtime(signin.EDITION_AI)
             self.assertIn("WorkBuddy", signin.find_workbuddy_runtime(signin.EDITION_CN))
+
+
+class AiGrowthAndEditionsTests(unittest.TestCase):
+    def test_ai_empty_travel_status_is_benign_skip(self):
+        signin._start_budget()
+
+        def fake_get(url, headers):
+            if url.endswith("/buddy/travel/status"):
+                return 200, {"code": 0, "msg": "OK", "data": {}}
+            if url.endswith("/v2/activity/growth/tasks"):
+                return 200, {"code": 0, "data": {"tasks": [{"task_id": 1, "code": "first_chat"}]}}
+            if url.endswith("/streak"):
+                return 200, {"code": 0, "data": {"streak": {"days": 0}, "makeup_cards": {"balance": 0}}}
+            if url.endswith("/redeem/summary"):
+                return 200, {"code": 0, "data": {"starter_status": "locked",
+                                                  "advanced_status": "locked",
+                                                  "legendary_status": "locked"}}
+            if url.endswith("/lottery/chances"):
+                return 200, {"code": 0, "data": {"balance": 0}}
+            if url.endswith("/energy"):
+                return 200, {"code": 0, "data": {"balance": 0}}
+            return 404, {}
+
+        def fake_post(url, headers, payload=None, **kwargs):
+            if url.endswith("/billing/meter/get-user-resource-summary"):
+                return 200, {"code": 0, "data": {"TotalCredits": 125}}
+            return 200, {"code": 0, "data": {"active": False, "claimed": False}}
+
+        with patch.object(signin, "get", side_effect=fake_get), \
+                patch.object(signin, "post", side_effect=fake_post):
+            code, out = signin.run_growth({}, "https://www.workbuddy.ai")
+        self.assertEqual(code, 0)
+        self.assertTrue(out["idle"])
+        self.assertNotIn("failures", out)
+        self.assertIn("AI 版暂未开放 Buddy 旅行", out["report"])
+        self.assertNotIn("旅行状态无法识别", out["report"])
+        self.assertNotIn("旅行状态未知", out["report"])
+        self.assertEqual(out["remaining_credits"], 125)
+
+    def test_auto_editions_runs_both_live_files_without_shared_exe_override(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cn_file = root / "workbuddy-desktop.info"
+            ai_file = root / "workbuddy-desktop-ai.info"
+            cn_file.write_text(json.dumps(cn_session()), encoding="utf-8")
+            ai_file.write_text(json.dumps(ai_session()), encoding="utf-8")
+            seen = []
+
+            def fake_run_one(action, auth_file, label=None, entry=None, *, allow_shared_override=True):
+                seen.append((action, label, auth_file, allow_shared_override))
+                return 0, {"result": "ALREADY", "report": label + " ok", "credits_gained": 0}, True, []
+
+            with patch.dict(os.environ, {"WORKBUDDY_ACCOUNTS_DIR": str(root / "accounts"),
+                                         "WORKBUDDY_SIGNIN_LOG": str(root / "signin.log")}), \
+                    patch.object(signin, "find_auth_files",
+                                 return_value=([(signin.EDITION_CN, str(cn_file)),
+                                                (signin.EDITION_AI, str(ai_file))], [])), \
+                    patch.object(signin, "_run_one_account", side_effect=fake_run_one), \
+                    patch.object(signin, "emit") as emit:
+                code = signin._run("silent-editions")
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, [
+            ("silent", signin.EDITION_CN, str(cn_file), False),
+            ("silent", signin.EDITION_AI, str(ai_file), False),
+        ])
+        emitted = emit.call_args.args[0]
+        self.assertEqual((emitted["result"], emitted["total"], emitted["needs_attention"]), ("ALL", 2, False))
 
 
 if __name__ == "__main__":

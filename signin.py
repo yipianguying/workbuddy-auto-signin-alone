@@ -99,6 +99,23 @@ RUNTIME_LAYOUTS = {
     EDITION_AI: ("WorkBuddyAI", "WorkBuddyAI.exe",
                  r"WorkBuddy\s*AI(?:\s+\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?)?"),
 }
+SCOOP_RUNTIME_LAYOUTS = {
+    # 版本 -> [(Scoop 应用目录名, 候选可执行文件名), ...]
+    EDITION_CN: (
+        ("workbuddy-cn", "WorkBuddy.exe"),
+        ("workbuddy-cn", "WorkBuddy-app.exe"),
+    ),
+    EDITION_AI: (
+        ("workbuddy", "WorkBuddyAI-app.exe"),
+        ("workbuddy", "WorkBuddyAI.exe"),
+        ("workbuddy-ai", "WorkBuddyAI-app.exe"),
+        ("workbuddy-ai", "WorkBuddyAI.exe"),
+    ),
+}
+EDITION_EXE_ENV = {
+    EDITION_CN: "WORKBUDDY_CN_EXE",
+    EDITION_AI: "WORKBUDDY_AI_EXE",
+}
 # CodeBuddy CLI 在 Linux 上使用 XDG 数据目录，凭据文件名与桌面端不同。
 # （issue #4 实测：~/.local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info，
 #  JSON 结构与桌面端一致，签到/成长中心接口全部照常工作）
@@ -573,13 +590,35 @@ def _parse_helper_reply(raw_bytes):
     raise AuthError("HELPER_PROTOCOL")
 
 
-def find_workbuddy_runtime(edition=EDITION_CN):
-    """找与凭据同版本的客户端运行时。WORKBUDDY_EXE 显式指定时始终优先。
+def _scoop_runtime_candidates(edition, home):
+    """枚举 Scoop 安装目录下的对应版本运行时，互不回退。"""
+    roots = []
+    seen = set()
+    for raw in (os.environ.get("SCOOP"), os.path.join(home, "scoop")):
+        if not raw:
+            continue
+        root = os.path.abspath(os.path.expanduser(raw))
+        key = os.path.normcase(root)
+        if key not in seen:
+            seen.add(key)
+            roots.append(root)
+    candidates = []
+    for root in roots:
+        for app_name, exe_name in SCOOP_RUNTIME_LAYOUTS.get(edition, ()):
+            candidates.append(os.path.join(root, "apps", app_name, "current", exe_name))
+    return candidates
+
+
+def find_workbuddy_runtime(edition=EDITION_CN, *, allow_shared_override=True):
+    """找与凭据同版本的客户端运行时。分版本环境变量及 WORKBUDDY_EXE 显式指定时优先。
 
     国内版与 AI 版互不回退：另一版客户端解不开这份信封（只会得到 KEY_MISMATCH），
     找不到时如实报告 RUNTIME_NOT_FOUND 更容易排查。macOS 暂只支持国内版的 WorkBuddy.app。
     """
-    override = os.environ.get("WORKBUDDY_EXE")
+    edition_env = EDITION_EXE_ENV.get(edition)
+    override = os.environ.get(edition_env) if edition_env else None
+    if not override and allow_shared_override:
+        override = os.environ.get("WORKBUDDY_EXE")
     if override:
         path = os.path.abspath(os.path.expanduser(override))
         if not os.path.isfile(path) or (os.name != "nt" and not os.access(path, os.X_OK)):
@@ -594,6 +633,7 @@ def find_workbuddy_runtime(edition=EDITION_CN):
         for name in ("ProgramFiles", "ProgramFiles(x86)"):
             if os.environ.get(name):
                 candidates.append(os.path.join(os.environ[name], folder, exe))
+        candidates.extend(_scoop_runtime_candidates(edition, home))
     elif sys.platform == "darwin" and edition == EDITION_CN:
         candidates = [_mac_runtime(os.path.join(root, "WorkBuddy.app"))
                       for root in ("/Applications", os.path.join(home, "Applications"))]
@@ -693,23 +733,27 @@ def _run_auth_helper(exe, request):
                 pipe.close()
 
 
-def resolve_session(session):
+def resolve_session(session, *, allow_shared_override=True):
     _validate_session(session)
     token = session["auth"]["accessToken"]
     if _token_format(token) != "plaintext":
-        token = _run_auth_helper(find_workbuddy_runtime(_session_edition(session)),
-                                 {"operation": "decrypt", "value": token})["accessToken"]
+        runtime = (find_workbuddy_runtime(_session_edition(session))
+                   if allow_shared_override
+                   else find_workbuddy_runtime(_session_edition(session), allow_shared_override=False))
+        token = _run_auth_helper(runtime, {"operation": "decrypt", "value": token})["accessToken"]
     _sensitive_values.add(token)
     return dict(session, auth=dict(session["auth"], accessToken=token))
 
 
-def run_doctor(session):
+def run_doctor(session, *, allow_shared_override=True):
     _validate_session(session)
     kind = _token_format(session["auth"]["accessToken"])
     out = {"result": "AUTH_READY", "credential_format": kind, "needs_attention": False,
            "report": "本地凭据格式有效；未验证服务端登录状态", "online_checked": False}
     if kind == "sym-v1":
-        runtime = find_workbuddy_runtime(_session_edition(session))
+        runtime = (find_workbuddy_runtime(_session_edition(session))
+                   if allow_shared_override
+                   else find_workbuddy_runtime(_session_edition(session), allow_shared_override=False))
         probe = _run_auth_helper(runtime, {"operation": "probe"})
         is_versioned, client_version = _runtime_version_info(runtime)
         out.update(runtime=runtime, electron_version=probe["electron"],
@@ -812,6 +856,30 @@ def _budget_slice(seconds):
     _budget_seconds = max(0.0, float(seconds))
 
 
+def _auth_candidates():
+    home = os.path.expanduser("~")
+    local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    new_auth_dir = os.path.join(home, ".workbuddy", "auth")
+    new_ai_auth_dir = os.path.join(home, ".workbuddy-ai", "auth")
+    cn_candidates = [
+        os.path.join(new_auth_dir, "workbuddy-desktop.info"),                 # 5.13.1+ 桌面端（迁移后新位置）
+        os.path.join(local, AUTH_BASENAME),                                   # Windows 桌面端（旧位置）
+        os.path.join(local, CLI_AUTH_BASENAME),                               # Windows CodeBuddy CLI / 插件
+        os.path.join(home, "Library", "Application Support", AUTH_BASENAME),  # macOS 桌面端（旧位置）
+        os.path.join(xdg_data, CLI_AUTH_BASENAME),                            # Linux CodeBuddy CLI
+    ]
+    if sys.platform == "linux":
+        cn_candidates.append(os.path.join(xdg_data, AUTH_BASENAME))           # Linux 桌面端（旧位置）
+    cn_candidates.append(os.path.join(home, ".config", AUTH_BASENAME))        # Linux（旧猜测，保留）
+    ai_candidates = [
+        os.path.join(new_ai_auth_dir, "workbuddy-desktop-ai.info"),           # 5.13.4+ AI 版（独立迁移目录）
+        os.path.join(new_auth_dir, "workbuddy-desktop-ai.info"),              # 5.13.1+ 桌面端（AI 版）
+        os.path.join(local, AI_AUTH_BASENAME),                                # Windows 桌面端（AI 版，旧位置）
+    ]
+    return cn_candidates, ai_candidates
+
+
 def find_auth_file():
     """按平台探测 WorkBuddy 桌面端写出的登录凭据文件，支持环境变量覆盖。
 
@@ -822,26 +890,33 @@ def find_auth_file():
     if override:
         # 环境变量优先，但文件不存在时单独报告，不给无关建议
         return (override if os.path.exists(override) else None), [override]
-    home = os.path.expanduser("~")
-    local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
-    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
-    new_auth_dir = os.path.join(home, ".workbuddy", "auth")
-    candidates = [
-        os.path.join(new_auth_dir, "workbuddy-desktop.info"),                 # 5.13.1+ 桌面端（迁移后新位置）
-        os.path.join(local, AUTH_BASENAME),                                   # Windows 桌面端（旧位置）
-        os.path.join(new_auth_dir, "workbuddy-desktop-ai.info"),              # 5.13.1+ 桌面端（AI 版）
-        os.path.join(local, AI_AUTH_BASENAME),                                # Windows 桌面端（AI 版，旧位置）
-        os.path.join(local, CLI_AUTH_BASENAME),                               # Windows CodeBuddy CLI / 插件
-        os.path.join(home, "Library", "Application Support", AUTH_BASENAME),  # macOS 桌面端（旧位置）
-        os.path.join(xdg_data, CLI_AUTH_BASENAME),                            # Linux CodeBuddy CLI
-    ]
-    if sys.platform == "linux":
-        candidates.append(os.path.join(xdg_data, AUTH_BASENAME))              # Linux 桌面端（旧位置）
-    candidates.append(os.path.join(home, ".config", AUTH_BASENAME))           # Linux（旧猜测，保留）
+    cn_candidates, ai_candidates = _auth_candidates()
+    # 保持国内版优先，其次 AI 版，再其次 CLI 与平台旧路径。
+    candidates = cn_candidates[:2] + ai_candidates + cn_candidates[2:]
     for c in candidates:
         if os.path.exists(c):
             return c, candidates
     return None, candidates
+
+
+def find_auth_files():
+    """按版本探测本机所有已登录的实时凭据文件（国内版 + AI 国际版）。
+
+    忽略单文件 WORKBUDDY_AUTH_FILE，避免双版本定时签到时互相屏蔽。
+    返回 ([(edition, path), ...], looked_in)。
+    """
+    cn_candidates, ai_candidates = _auth_candidates()
+    found = []
+    seen = set()
+    for edition, group in ((EDITION_CN, cn_candidates), (EDITION_AI, ai_candidates)):
+        for candidate in group:
+            if os.path.exists(candidate):
+                key = os.path.normcase(os.path.abspath(candidate))
+                if key not in seen:
+                    seen.add(key)
+                    found.append((edition, candidate))
+                break
+    return found, cn_candidates + ai_candidates
 
 
 def read_credential_bytes(auth_file, attempts=3, delay=2.0):
@@ -2363,6 +2438,7 @@ def run_growth(headers, endpoint):
 
     # --- 1. Buddy 旅行：先领已有礼物，派出放到能量开 Buddy 之后 ---
     # 开 Buddy 会覆盖旅行记录；只有明确 idle 才能开，状态未知也不能放行。
+    is_ai_endpoint = (urllib.parse.urlsplit(endpoint).hostname or "").casefold() == AI_DOMAIN
     travel = None
     daily_limit = False
     try:
@@ -2381,6 +2457,10 @@ def run_growth(headers, endpoint):
             if state in ("idle", "traveling", "arrived"):
                 travel = state
                 daily_limit = bool(dig(sbody, "daily_limit_reached"))
+            elif is_ai_endpoint and isinstance(sbody, dict) and sbody.get("data") == {}:
+                # WorkBuddy AI 版（5.13.4 实测）暂未开放 Buddy 旅行，返回 code=0 且 data={}
+                travel = "unsupported"
+                parts.append("AI 版暂未开放 Buddy 旅行")
             else:
                 parts.append("旅行状态无法识别，跳过开 Buddy 与派出")
                 failures += 1
@@ -2824,7 +2904,9 @@ def run_growth(headers, endpoint):
             hard_failures += 1
 
     # --- 6. Buddy 盲盒（能量攒够 cost_per_open 就开；能量没有其它消耗出口）---
-    if travel != "idle":
+    if travel == "unsupported":
+        pass
+    elif travel != "idle":
         parts.append("Buddy 盲盒跳过：%s" % (
             "旅行尚未结束或礼物尚未领到" if travel in ("traveling", "arrived") else "旅行状态未知"))
     elif _budget_left() <= 0:
@@ -3143,27 +3225,31 @@ def run_daily(headers, endpoint):
     return code, out, quiet
 
 
-KNOWN_ACTIONS = ("auto", "silent", "growth", "silent-poll", "silent-growth",
+KNOWN_ACTIONS = ("auto", "silent", "auto-editions", "silent-editions",
+                 "growth", "silent-poll", "silent-growth",
                  "status", "claim", "all", "doctor",
                  "accounts", "bind", "use", "unbind", "help")
 # 账号管理命令：只操作账号清单，不联网。
 ACCOUNT_ACTIONS = ("accounts", "bind", "use", "unbind")
+# 双版本实时凭据轮转命令：同时发现并签到国内版与 AI 国际版。
+EDITION_ACTIONS = ("auto-editions", "silent-editions")
 # 轮转命令：绑定多个账号时，一个账号跑完自动切下一个。
-ROTATION_ACTIONS = ("auto", "silent", "growth", "silent-poll", "silent-growth")
+ROTATION_ACTIONS = ("auto", "silent", "auto-editions", "silent-editions",
+                    "growth", "silent-poll", "silent-growth")
 # 涉及签到或成长中心写操作的命令共享运行锁。status 和 doctor 可直接执行。
 RUN_LOCK_ACTIONS = ROTATION_ACTIONS + ("claim", "all")
 
 
 def _help_output():
     return {"result": "HELP", "usage": [
-        "signin.py [auto|silent|growth|silent-poll|silent-growth|doctor|status|claim|all] "
+        "signin.py [auto|silent|auto-editions|silent-editions|growth|silent-poll|silent-growth|doctor|status|claim|all] "
         "[--account <账号名|current>]",
         "signin.py bind <账号名> [--from <凭据文件>] [--force]",
         "signin.py accounts",
         "signin.py use <账号名>",
         "signin.py unbind <账号名>",
-    ], "report": "绑定多个账号后，auto/silent/growth/轮询会依次跑完全部账号；"
-                 "每个账号的凭据在 bind 时快照，重新登录后执行 bind <名字> --force 更新"}
+    ], "report": "auto-editions/silent-editions 会同时探测并依次执行国内版与 AI 国际版的实时凭据；"
+                 "绑定多个账号后，auto/silent/growth/轮询会依次跑完全部账号"}
 
 
 def _parse_argv(argv):
@@ -3336,7 +3422,7 @@ def _rebind_hint(label, entry):
             % (name, name))
 
 
-def _run_one_account(action, auth_file, label=None, entry=None):
+def _run_one_account(action, auth_file, label=None, entry=None, *, allow_shared_override=True):
     """跑单个账号的凭据；返回 (code, out, quiet, steps)，所有异常都转成可汇报结果。"""
     if auth_file is None:
         return 1, {"result": "MISSING", "needs_attention": True,
@@ -3364,13 +3450,13 @@ def _run_one_account(action, auth_file, label=None, entry=None):
         if entry and entry.get("uid") and session["account"]["uid"] != entry["uid"]:
             raise AuthError("UID_MISMATCH")
         if action == "doctor":
-            return 0, run_doctor(session), False, []
+            return 0, run_doctor(session, allow_shared_override=allow_shared_override), False, []
         # 过期预判只适用于绑定快照；客户端当前登录沿用原有服务端认证行为。
         expired = _session_expired(session) if entry else None
         if expired:
             return 1, {"result": "EXPIRED", "needs_attention": True,
                        "report": "快照已于 %s 过期。" % expired + _rebind_hint(label, entry)}, False, []
-        session = resolve_session(session)
+        session = resolve_session(session, allow_shared_override=allow_shared_override)
         headers = build_headers(session)
     except AuthError as e:
         return 1, e.output(), False, []
@@ -3388,7 +3474,7 @@ def _run_one_account(action, auth_file, label=None, entry=None):
     return code, out, quiet, steps
 
 
-def _run_rotation(action, contexts, warnings):
+def _run_rotation(action, contexts, warnings, *, allow_shared_override=True):
     """多账号串行：一个账号跑完再切下一个；单个账号失败不中断其余账号。
 
     预算在同一份总预算里按"剩余时间 / 剩余账号数"切片（见 _budget_slice），
@@ -3412,7 +3498,8 @@ def _run_rotation(action, contexts, warnings):
             break
         _budget_slice(max(ACCOUNT_MIN_SLICE, remaining / (total - index)))
         try:
-            code, out, quiet, _ = _run_one_account(action, path, label, entry)
+            code, out, quiet, _ = _run_one_account(
+                action, path, label, entry, allow_shared_override=allow_shared_override)
         except Exception as e:
             # 一个账号的意外异常绝不能带走其余账号——"切到下一个账号"正是这个功能的意义。
             code, quiet = 2, False
@@ -3452,14 +3539,22 @@ def _run_rotation(action, contexts, warnings):
 
 def _run(action, account=None, source=None, force=False):
     name = account
+    all_editions = action in EDITION_ACTIONS
     # auto-all / silent-all 是显式写法，语义与绑定多账号后的 auto / silent 相同。
     if action in ("auto-all", "silent-all"):
         action = "silent" if action == "silent-all" else "auto"
+    elif all_editions:
+        action = "silent" if action == "silent-editions" else "auto"
     _start_budget(action)
     if action not in KNOWN_ACTIONS:
         emit({"result": "ERROR",
               "report": "未知命令：%s（可用：%s）" % (action, " / ".join(KNOWN_ACTIONS))},
              action)
+        return 2
+
+    if all_editions and name is not None:
+        emit({"result": "ERROR", "needs_attention": True,
+              "report": "--account 不能与 auto-editions/silent-editions 同时使用"}, action)
         return 2
 
     if action in ACCOUNT_ACTIONS:
@@ -3473,8 +3568,8 @@ def _run(action, account=None, source=None, force=False):
         with _run_lock(RUN_LOCK_TIMEOUT) as acquired:
             if not acquired:
                 return _skip_locked(action)
-            return _run_accounts(action, name)
-    return _run_accounts(action, name)
+            return _run_accounts(action, name, all_editions=all_editions)
+    return _run_accounts(action, name, all_editions=all_editions)
 
 
 def _skip_locked(action):
@@ -3486,12 +3581,21 @@ def _skip_locked(action):
     return 0
 
 
-def _run_accounts(action, name):
-    try:
-        contexts, warnings = credential_plan(name, rotate=action in ROTATION_ACTIONS)
-    except AccountsError as e:
-        emit(e.output(), action)
-        return 2 if e.result == "NO_AUTH" else 1
+def _run_accounts(action, name, *, all_editions=False):
+    if all_editions:
+        found, looked_in = find_auth_files()
+        if not found:
+            emit({"result": "NO_AUTH", "needs_attention": True, "looked_in": looked_in,
+                  "report": "未找到国内版或 AI 国际版登录凭据，请先登录 WorkBuddy 桌面端"}, action)
+            return 2
+        contexts = [(edition, path, None) for edition, path in found]
+        warnings = []
+    else:
+        try:
+            contexts, warnings = credential_plan(name, rotate=action in ROTATION_ACTIONS)
+        except AccountsError as e:
+            emit(e.output(), action)
+            return 2 if e.result == "NO_AUTH" else 1
 
     if not contexts:
         emit({"result": "NO_ACCOUNTS", "report": "账号清单里没有可执行的账号；"
@@ -3502,10 +3606,11 @@ def _run_accounts(action, name):
     if len(contexts) > 1:
         # 多账号：预算要按账号数放大（默认值），再在账号之间切片。
         _start_budget(action, len(contexts))
-        return _run_rotation(action, contexts, warnings)
+        return _run_rotation(action, contexts, warnings, allow_shared_override=not all_editions)
 
     label, path, entry = contexts[0]
-    code, out, quiet, steps = _run_one_account(action, path, label, entry)
+    code, out, quiet, steps = _run_one_account(
+        action, path, label, entry, allow_shared_override=not all_editions)
     _record_account_run(label, out, code, entry)
     if label:
         out.setdefault("account", label)
