@@ -3226,29 +3226,29 @@ def run_daily(headers, endpoint):
 
 
 KNOWN_ACTIONS = ("auto", "silent", "auto-editions", "silent-editions",
-                 "growth", "silent-poll", "silent-growth",
+                 "silent-poll-editions", "growth", "silent-poll", "silent-growth",
                  "status", "claim", "all", "doctor",
                  "accounts", "bind", "use", "unbind", "help")
 # 账号管理命令：只操作账号清单，不联网。
 ACCOUNT_ACTIONS = ("accounts", "bind", "use", "unbind")
 # 双版本实时凭据轮转命令：同时发现并签到国内版与 AI 国际版。
-EDITION_ACTIONS = ("auto-editions", "silent-editions")
+EDITION_ACTIONS = ("auto-editions", "silent-editions", "silent-poll-editions")
 # 轮转命令：绑定多个账号时，一个账号跑完自动切下一个。
 ROTATION_ACTIONS = ("auto", "silent", "auto-editions", "silent-editions",
-                    "growth", "silent-poll", "silent-growth")
+                    "silent-poll-editions", "growth", "silent-poll", "silent-growth")
 # 涉及签到或成长中心写操作的命令共享运行锁。status 和 doctor 可直接执行。
 RUN_LOCK_ACTIONS = ROTATION_ACTIONS + ("claim", "all")
 
 
 def _help_output():
     return {"result": "HELP", "usage": [
-        "signin.py [auto|silent|auto-editions|silent-editions|growth|silent-poll|silent-growth|doctor|status|claim|all] "
+        "signin.py [auto|silent|auto-editions|silent-editions|silent-poll-editions|growth|silent-poll|silent-growth|doctor|status|claim|all] "
         "[--account <账号名|current>]",
         "signin.py bind <账号名> [--from <凭据文件>] [--force]",
         "signin.py accounts",
         "signin.py use <账号名>",
         "signin.py unbind <账号名>",
-    ], "report": "auto-editions/silent-editions 会同时探测并依次执行国内版与 AI 国际版的实时凭据；"
+    ], "report": "auto-editions/silent-editions/silent-poll-editions 会同时探测并依次执行国内版与 AI 国际版的实时凭据；"
                  "绑定多个账号后，auto/silent/growth/轮询会依次跑完全部账号"}
 
 
@@ -3544,7 +3544,8 @@ def _run(action, account=None, source=None, force=False):
     if action in ("auto-all", "silent-all"):
         action = "silent" if action == "silent-all" else "auto"
     elif all_editions:
-        action = "silent" if action == "silent-editions" else "auto"
+        action = {"silent-editions": "silent",
+                  "silent-poll-editions": "silent-poll"}.get(action, "auto")
     _start_budget(action)
     if action not in KNOWN_ACTIONS:
         emit({"result": "ERROR",

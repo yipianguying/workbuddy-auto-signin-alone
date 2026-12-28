@@ -351,6 +351,52 @@ class AiGrowthAndEditionsTests(unittest.TestCase):
         emitted = emit.call_args.args[0]
         self.assertEqual((emitted["result"], emitted["total"], emitted["needs_attention"]), ("ALL", 2, False))
 
+    def test_silent_poll_editions_respects_quiet_and_poll_trigger(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cn_file = root / "workbuddy-desktop.info"
+            ai_file = root / "workbuddy-desktop-ai.info"
+            cn_file.write_text(json.dumps(cn_session()), encoding="utf-8")
+            ai_file.write_text(json.dumps(ai_session()), encoding="utf-8")
+            seen = []
+
+            def make_runner(ai_quiet):
+                def fake_run_one(action, auth_file, label=None, entry=None, *, allow_shared_override=True):
+                    seen.append((action, label, allow_shared_override))
+                    quiet = True if label == signin.EDITION_CN else ai_quiet
+                    return 0, {"result": "ALREADY", "report": label + " ok", "credits_gained": 0}, quiet, []
+                return fake_run_one
+
+            env = {"WORKBUDDY_ACCOUNTS_DIR": str(root / "accounts"),
+                   "WORKBUDDY_SIGNIN_LOG": str(root / "signin.log"),
+                   "WORKBUDDY_GROWTH_LOG_EMPTY": ""}
+            with patch.dict(os.environ, env), \
+                    patch.object(signin, "find_auth_files",
+                                 return_value=([(signin.EDITION_CN, str(cn_file)),
+                                                (signin.EDITION_AI, str(ai_file))], [])), \
+                    patch.object(signin, "_run_one_account", side_effect=make_runner(True)), \
+                    patch.object(signin, "emit") as emit_idle:
+                code_idle = signin._run("silent-poll-editions")
+            self.assertEqual(code_idle, 0)
+            emit_idle.assert_not_called()
+            self.assertEqual(seen, [
+                ("silent-poll", signin.EDITION_CN, False),
+                ("silent-poll", signin.EDITION_AI, False),
+            ])
+            seen.clear()
+            with patch.dict(os.environ, env), \
+                    patch.object(signin, "find_auth_files",
+                                 return_value=([(signin.EDITION_CN, str(cn_file)),
+                                                (signin.EDITION_AI, str(ai_file))], [])), \
+                    patch.object(signin, "_run_one_account", side_effect=make_runner(False)), \
+                    patch.object(signin, "emit") as emit_active:
+                code_active = signin._run("silent-poll-editions")
+            self.assertEqual(code_active, 0)
+            emit_active.assert_called_once()
+            emitted = emit_active.call_args.args[0]
+            self.assertEqual((emitted["result"], emitted["trigger"], emitted["total"]), ("ALL", "poll", 2))
+            self.assertEqual(emit_active.call_args.args[1], "silent-poll")
+
 
 if __name__ == "__main__":
     unittest.main()
