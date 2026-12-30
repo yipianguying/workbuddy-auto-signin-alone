@@ -458,6 +458,38 @@ class HelperTests(unittest.TestCase):
         self.assertLess(time.monotonic() - before, 3)
         self.assertIsNotNone(processes[0].poll())
 
+    def test_call_auth_helper_retries_once_on_timeout(self):
+        with patch.object(signin, "_run_auth_helper",
+                          side_effect=[signin.AuthError("HELPER_TIMEOUT"),
+                                       {"version": 1, "ok": True, "electron": "37.10.3"}]) as helper, \
+                patch.object(signin, "_budget_left", return_value=30.0), \
+                patch.object(signin.time, "sleep") as sleep:
+            reply = signin._call_auth_helper("fake", {"operation": "probe"})
+        self.assertTrue(reply["ok"])
+        self.assertEqual(helper.call_count, 2)
+        sleep.assert_called_once_with(signin.AUTH_HELPER_RETRY_DELAY)
+
+    def test_call_auth_helper_skips_retry_for_non_timeout_or_low_budget(self):
+        with patch.object(signin, "_run_auth_helper",
+                          side_effect=signin.AuthError("KEY_MISMATCH")) as helper, \
+                patch.object(signin, "_budget_left", return_value=30.0), \
+                patch.object(signin.time, "sleep") as sleep:
+            with self.assertRaises(signin.AuthError) as caught:
+                signin._call_auth_helper("fake", {"operation": "decrypt"})
+        self.assertEqual(caught.exception.reason, "KEY_MISMATCH")
+        self.assertEqual(helper.call_count, 1)
+        sleep.assert_not_called()
+
+        with patch.object(signin, "_run_auth_helper",
+                          side_effect=signin.AuthError("HELPER_TIMEOUT")) as helper, \
+                patch.object(signin, "_budget_left", return_value=1.0), \
+                patch.object(signin.time, "sleep") as sleep:
+            with self.assertRaises(signin.AuthError) as caught:
+                signin._call_auth_helper("fake", {"operation": "decrypt"})
+        self.assertEqual(caught.exception.reason, "HELPER_TIMEOUT")
+        self.assertEqual(helper.call_count, 1)
+        sleep.assert_not_called()
+
     def test_total_budget_prevents_start(self):
         with patch.object(signin, "_budget_left", return_value=0), patch.object(signin.subprocess, "Popen") as popen:
             self.assert_failure("HELPER_TIMEOUT")

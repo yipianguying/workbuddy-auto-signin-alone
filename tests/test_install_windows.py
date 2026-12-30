@@ -31,7 +31,7 @@ def current_user_identity(shell):
 
 
 HARNESS = r'''
-param($Installer, $TracePath, $Scenario)
+param($Installer, $TracePath, $Scenario, [switch]$Editions)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Import-Module Microsoft.PowerShell.Management
@@ -115,14 +115,14 @@ $fake = New-Module -ArgumentList $TracePath, $Scenario, (Split-Path $Installer) 
         Register-ScheduledTask, Get-ScheduledTask, Get-ScheduledTaskInfo
 }
 Import-Module $fake -Force
-& $Installer
+if ($Editions) { & $Installer -Editions } else { & $Installer }
 exit $LASTEXITCODE
 '''
 
 
 @unittest.skipUnless(SHELLS, "Windows PowerShell is required for installer tests")
 class WindowsInstallerTests(unittest.TestCase):
-    def run_installer(self, shell, scenario, prefix="workbuddy installer 空格 ", neutral_cwd=False):
+    def run_installer(self, shell, scenario, prefix="workbuddy installer 空格 ", neutral_cwd=False, editions=False):
         with tempfile.TemporaryDirectory(prefix=prefix) as temp:
             root = Path(temp)
             installer = root / "install-windows.ps1"
@@ -136,10 +136,13 @@ class WindowsInstallerTests(unittest.TestCase):
             if neutral_cwd:
                 cwd = root / "cwd"
                 cwd.mkdir()
+            cmd = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                   "-File", str(harness), "-Installer", str(installer),
+                   "-TracePath", str(trace), "-Scenario", scenario]
+            if editions:
+                cmd.append("-Editions")
             result = subprocess.run(
-                [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                 "-File", str(harness), "-Installer", str(installer),
-                 "-TracePath", str(trace), "-Scenario", scenario],
+                cmd,
                 cwd=cwd, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
             events = [json.loads(line) for line in trace.read_text(encoding="utf-8-sig").splitlines()] \
                 if trace.exists() else []
@@ -231,6 +234,27 @@ class WindowsInstallerTests(unittest.TestCase):
                 result, events = self.run_installer(shell, "principal-error")
                 self.assert_failed(result)
                 self.assertEqual(events, [])
+
+    def test_editions_switch_registers_dual_edition_modes(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                result, events = self.run_installer(shell, "success", editions=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("两个定时任务已就位", result.stdout)
+                self.assertIn("双版本签到", result.stdout)
+                self.assertEqual([(e["kind"], e["name"]) for e in events],
+                                 [("register", DAILY), ("register", POLL),
+                                  ("get", DAILY), ("info", DAILY),
+                                  ("get", POLL), ("info", POLL)])
+                for event, mode, seconds in zip(events[:2], ("silent-editions", "silent-poll-editions"), (600, 300)):
+                    value = event["value"]
+                    self.assertEqual(value["settings"]["Seconds"], seconds)
+                    self.assertTrue(value["settings"]["StartWhenAvailable"])
+                    self.assertTrue(value["settings"]["Hidden"])
+                    self.assertRegex(value["action"]["Arguments"], '^".*signin[.]py" ' + mode + '$')
+                self.assertEqual(events[0]["value"]["triggers"]["At"], "00:05")
+                self.assertEqual([t["At"] for t in events[1]["value"]["triggers"]],
+                                 ["01:00", "05:00", "09:00", "13:00", "17:00", "21:00"])
 
 
 if __name__ == "__main__":

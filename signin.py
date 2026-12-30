@@ -181,7 +181,9 @@ RUN_LOCK_TIMEOUT = 30.0
 # 服务端说「请求处理中」时，等它落库再回查签到状态的时间。
 CLAIM_IN_FLIGHT_WAIT = 3.0
 
-AUTH_HELPER_TIMEOUT = 10.0
+AUTH_HELPER_TIMEOUT = 20.0
+AUTH_HELPER_RETRIES = 1
+AUTH_HELPER_RETRY_DELAY = 0.5
 AUTH_INPUT_LIMIT = 65536
 AUTH_OUTPUT_LIMIT = 65536
 TOKEN_LIMIT = 32768
@@ -905,6 +907,19 @@ def _run_auth_helper(exe, request):
         _close_windows_job(job)
 
 
+def _call_auth_helper(exe, request):
+    """调用凭据辅助子进程；仅在超时且预算充足时短暂退避重试一次，缓解冷启动偶发超时。"""
+    for attempt in range(AUTH_HELPER_RETRIES + 1):
+        try:
+            return _run_auth_helper(exe, request)
+        except AuthError as err:
+            if (err.reason != "HELPER_TIMEOUT"
+                    or attempt >= AUTH_HELPER_RETRIES
+                    or _budget_left() <= AUTH_HELPER_RETRY_DELAY + 1.0):
+                raise
+            time.sleep(AUTH_HELPER_RETRY_DELAY)
+
+
 def resolve_session(session, *, allow_shared_override=True):
     _validate_session(session)
     token = session["auth"]["accessToken"]
@@ -912,7 +927,7 @@ def resolve_session(session, *, allow_shared_override=True):
         runtime = (find_workbuddy_runtime(_session_edition(session))
                    if allow_shared_override
                    else find_workbuddy_runtime(_session_edition(session), allow_shared_override=False))
-        token = _run_auth_helper(runtime, {"operation": "decrypt", "value": token})["accessToken"]
+        token = _call_auth_helper(runtime, {"operation": "decrypt", "value": token})["accessToken"]
     _sensitive_values.add(token)
     return dict(session, auth=dict(session["auth"], accessToken=token))
 
@@ -926,7 +941,7 @@ def run_doctor(session, *, allow_shared_override=True):
         runtime = (find_workbuddy_runtime(_session_edition(session))
                    if allow_shared_override
                    else find_workbuddy_runtime(_session_edition(session), allow_shared_override=False))
-        probe = _run_auth_helper(runtime, {"operation": "probe"})
+        probe = _call_auth_helper(runtime, {"operation": "probe"})
         is_versioned, client_version = _runtime_version_info(runtime)
         out.update(runtime=runtime, electron_version=probe["electron"],
                    versioned_runtime=is_versioned,

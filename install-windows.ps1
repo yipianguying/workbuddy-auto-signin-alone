@@ -9,12 +9,18 @@
 #
 # 用法：在本仓库目录下，用 PowerShell 运行
 #     powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
+# 双版本（同时探测国内版与 AI 国际版）：
+#     powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -Editions
 #
 # 会创建两个定时任务：
 #   1) WorkBuddyAutoSignin   每天 00:05    签到 + 成长中心，静默写 signin.log
 #   2) WorkBuddyGrowthPoll   每 4 小时     补签（未签才签）+ 成长中心全套
 #
 # 两者都零 Token、无窗口、开机错过会自动补跑。
+
+param(
+    [switch]$Editions
+)
 
 $ErrorActionPreference = "Stop"
 
@@ -100,9 +106,23 @@ Write-Host " $signin" -ForegroundColor Green
 
 # --- 3. 创建两个定时任务 ---
 Write-Host "[3/3] 创建定时任务 ..." -NoNewline
+$dailyMode = if ($Editions) { "silent-editions" } else { "silent" }
+$pollMode  = if ($Editions) { "silent-poll-editions" } else { "silent-poll" }
+$dailyWhat = if ($Editions) { "双版本签到 + 成长中心" } else { "签到 + 成长中心" }
+$pollWhat  = if ($Editions) { "双版本补签 + 成长中心全套" } else { "补签 + 成长中心全套" }
+$dailyDesc = if ($Editions) {
+    "WorkBuddy daily auto signin (dual-edition, silent, zero token)"
+} else {
+    "WorkBuddy daily auto signin (silent, zero token)"
+}
+$pollDesc = if ($Editions) {
+    "WorkBuddy poll (dual-edition, catch-up signin + growth center)"
+} else {
+    "WorkBuddy poll (catch-up signin + growth center)"
+}
 $taskRows = @(
-    @{ Name = "WorkBuddyAutoSignin"; When = "每天 00:05"; What = "签到 + 成长中心" },
-    @{ Name = "WorkBuddyGrowthPoll"; When = "每 4 小时"; What = "补签 + 成长中心全套" }
+    @{ Name = "WorkBuddyAutoSignin"; When = "每天 00:05"; What = $dailyWhat },
+    @{ Name = "WorkBuddyGrowthPoll"; When = "每 4 小时"; What = $pollWhat }
 )
 $registeredTasks = @()
 $verifiedTasks = @()
@@ -120,14 +140,14 @@ try {
         -RunLevel Limited -ErrorAction Stop
 
     # 任务 1：每日签到（每天 00:05）
-    $act1 = New-ScheduledTaskAction -Execute $pythonw -Argument "`"$signin`" silent" -ErrorAction Stop
+    $act1 = New-ScheduledTaskAction -Execute $pythonw -Argument "`"$signin`" $dailyMode" -ErrorAction Stop
     $tri1 = New-ScheduledTaskTrigger -Daily -At "00:05" -ErrorAction Stop
     $set1 = New-ScheduledTaskSettingsSet -StartWhenAvailable -Hidden `
             -DontStopIfGoingOnBatteries -AllowStartIfOnBatteries `
             -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -ErrorAction Stop
     Register-ScheduledTask -TaskName $currentTask -TaskPath "\" `
         -Action $act1 -Trigger $tri1 -Settings $set1 -Principal $principal `
-        -Description "WorkBuddy daily auto signin (silent, zero token)" -Force -ErrorAction Stop | Out-Null
+        -Description $dailyDesc -Force -ErrorAction Stop | Out-Null
     $registeredTasks += $currentTask
 
     # 任务 2：轮询（每天 01/05/09/13/17/21 点，共 6 次）
@@ -140,17 +160,16 @@ try {
     foreach ($hh in @("01:00", "05:00", "09:00", "13:00", "17:00", "21:00")) {
         $tri2 += New-ScheduledTaskTrigger -Daily -At $hh -ErrorAction Stop
     }
-    # 跑的是 silent-poll：先查签到状态、未签才补签，再跑成长中心。签到的机会因此
-    # 从"一天一次"变成"一天七次"——00:05 那次撞上关机/睡眠/刚开机网络没就绪时，
-    # 01 点那轮就能兜住，而不是眼睁睁断掉连签。（silent-growth 是它的旧名，
-    # 已经装过旧版计划任务的机器继续用那个名字也能跑，行为一致。）
-    $act2 = New-ScheduledTaskAction -Execute $pythonw -Argument "`"$signin`" silent-poll" -ErrorAction Stop
+    # 默认跑 silent-poll（传入 -Editions 时为 silent-poll-editions）：先查签到状态、
+    # 未签才补签，再跑成长中心。签到的机会因此从"一天一次"变成"一天七次"——00:05 那次
+    # 撞上关机/睡眠/刚开机网络没就绪时，01 点那轮就能兜住，而不是眼睁睁断掉连签。
+    $act2 = New-ScheduledTaskAction -Execute $pythonw -Argument "`"$signin`" $pollMode" -ErrorAction Stop
     $set2 = New-ScheduledTaskSettingsSet -StartWhenAvailable -Hidden `
             -DontStopIfGoingOnBatteries -AllowStartIfOnBatteries `
             -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -ErrorAction Stop
     Register-ScheduledTask -TaskName $currentTask -TaskPath "\" `
         -Action $act2 -Trigger $tri2 -Settings $set2 -Principal $principal `
-        -Description "WorkBuddy poll (catch-up signin + growth center)" -Force -ErrorAction Stop | Out-Null
+        -Description $pollDesc -Force -ErrorAction Stop | Out-Null
     $registeredTasks += $currentTask
 
     # 两个任务及运行信息均回读成功后才宣布完成；同名旧任务不能掩盖注册失败。
